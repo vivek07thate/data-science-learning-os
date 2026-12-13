@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import time
 from typing import Any, Iterator
 
 import pandas as pd
@@ -218,30 +219,78 @@ VALID_BANK_STATUSES = ("Todo", "Attempted", "Solved", "Revisit")
 class _DBConnection:
     """Thin wrapper giving SQLite and PostgreSQL an identical execution interface."""
 
-    def __init__(self, raw_conn: Any, is_postgres: bool) -> None:
+    def __init__(
+        self,
+        raw_conn: Any,
+        is_postgres: bool,
+        pool: Any = None,
+        db_url: str = "",
+    ) -> None:
         self.raw = raw_conn
         self.is_postgres = is_postgres
+        self._pool = pool
+        self._db_url = db_url
+        self._has_executed = False
+
+    def _reconnect_pg(self) -> None:
+        """Discard broken pooled connection/pool and open a fresh PostgreSQL connection."""
+        if self._pool is not None and not getattr(self._pool, "closed", False):
+            try:
+                self._pool.putconn(self.raw, close=True)
+            except Exception:
+                pass
+        self._pool, self.raw = _checkout_pg_connection(self._db_url, reset_pool=True)
+
+    def _run_pg(self, op_fn: Any) -> Any:
+        """Execute a PostgreSQL operation, transparently recovering idle-dropped connections."""
+        from psycopg2 import InterfaceError, OperationalError
+
+        max_attempts = 1 if self._has_executed else 3
+        for attempt in range(max_attempts):
+            try:
+                res = op_fn()
+                self._has_executed = True
+                return res
+            except (OperationalError, InterfaceError):
+                if self._has_executed or attempt == max_attempts - 1:
+                    raise
+                time.sleep(0.35 * (attempt + 1))
+                self._reconnect_pg()
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
         adapted = sql.replace("?", "%s") if self.is_postgres else sql
-        cur = self.raw.cursor()
-        cur.execute(adapted, params)
-        return cur
+
+        def _op() -> Any:
+            cur = self.raw.cursor()
+            cur.execute(adapted, params)
+            return cur
+
+        if self.is_postgres:
+            return self._run_pg(_op)
+        return _op()
 
     def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> None:
         if not seq_of_params:
             return
         adapted = sql.replace("?", "%s") if self.is_postgres else sql
-        cur = self.raw.cursor()
-        if self.is_postgres:
-            from psycopg2.extras import execute_batch
 
-            execute_batch(cur, adapted, seq_of_params, page_size=100)
+        def _op() -> None:
+            cur = self.raw.cursor()
+            if self.is_postgres:
+                from psycopg2.extras import execute_batch
+
+                execute_batch(cur, adapted, seq_of_params, page_size=100)
+            else:
+                cur.executemany(adapted, seq_of_params)
+
+        if self.is_postgres:
+            self._run_pg(_op)
         else:
-            cur.executemany(adapted, seq_of_params)
+            _op()
 
     def commit(self) -> None:
         self.raw.commit()
+        self._has_executed = False
 
 
 def get_database_url() -> str:
@@ -273,20 +322,61 @@ def get_storage_label() -> str:
 
 
 def _get_pg_pool(db_url: str) -> Any:
-    """Return or create a reusable PostgreSQL connection pool for low-latency queries."""
+    """Return or create a reusable PostgreSQL connection pool with keepalives."""
     pool = _PG_POOLS.get(db_url)
     if pool is None or getattr(pool, "closed", False):
         from psycopg2.extras import RealDictCursor
         from psycopg2.pool import ThreadedConnectionPool
 
         pool = ThreadedConnectionPool(
-            minconn=1,
+            minconn=0,
             maxconn=6,
             dsn=db_url,
             cursor_factory=RealDictCursor,
+            connect_timeout=15,
+            keepalives=1,
+            keepalives_idle=20,
+            keepalives_interval=10,
+            keepalives_count=5,
         )
         _PG_POOLS[db_url] = pool
     return pool
+
+
+def _reset_pg_pool(db_url: str) -> None:
+    """Close and evict a cached PostgreSQL pool after dead-socket or timeout errors."""
+    old_pool = _PG_POOLS.pop(db_url, None)
+    if old_pool is not None and not getattr(old_pool, "closed", False):
+        try:
+            old_pool.closeall()
+        except Exception:
+            pass
+
+
+def _checkout_pg_connection(db_url: str, *, reset_pool: bool = False) -> tuple[Any, Any]:
+    """Check out an open PostgreSQL connection, resetting stale pools transparently."""
+    from psycopg2 import InterfaceError, OperationalError
+
+    if reset_pool:
+        _reset_pg_pool(db_url)
+
+    for attempt in range(2):
+        pool = _get_pg_pool(db_url)
+        try:
+            raw_conn = pool.getconn()
+            if getattr(raw_conn, "closed", 0):
+                pool.putconn(raw_conn, close=True)
+                raw_conn = pool.getconn()
+            if getattr(raw_conn, "closed", 0):
+                raise OperationalError("Pooled PostgreSQL connection is already closed.")
+            return pool, raw_conn
+        except (OperationalError, InterfaceError):
+            _reset_pg_pool(db_url)
+            if attempt == 1:
+                raise
+            time.sleep(0.35)
+
+    raise OperationalError("Unable to acquire PostgreSQL connection.")
 
 
 @contextmanager
@@ -294,22 +384,39 @@ def get_connection() -> Iterator[_DBConnection]:
     """Open a SQLite or pooled PostgreSQL connection and release it cleanly on exit."""
     db_url = get_database_url()
     if db_url:
-        pool = _get_pg_pool(db_url)
-        raw_conn = pool.getconn()
-        # Re-open if a pooled cloud connection was closed during server idle.
-        if getattr(raw_conn, "closed", 0):
-            pool.putconn(raw_conn, close=True)
-            raw_conn = pool.getconn()
+        pool, raw_conn = _checkout_pg_connection(db_url)
+        wrapper = _DBConnection(raw_conn, True, pool=pool, db_url=db_url)
+        conn_broken = False
         try:
-            yield _DBConnection(raw_conn, True)
-        except Exception:
-            if not getattr(raw_conn, "closed", 0):
-                raw_conn.rollback()
+            yield wrapper
+        except Exception as exc:
+            from psycopg2 import InterfaceError, OperationalError
+
+            if isinstance(exc, (OperationalError, InterfaceError)):
+                conn_broken = True
+            if not conn_broken and not getattr(wrapper.raw, "closed", 0):
+                try:
+                    wrapper.raw.rollback()
+                except Exception:
+                    conn_broken = True
             raise
         finally:
-            if not getattr(raw_conn, "closed", 0):
-                raw_conn.rollback()
-            pool.putconn(raw_conn, close=bool(getattr(raw_conn, "closed", 0)))
+            active_raw = wrapper.raw
+            active_pool = wrapper._pool
+            is_closed = bool(getattr(active_raw, "closed", 0)) or conn_broken
+            if not is_closed:
+                try:
+                    active_raw.rollback()
+                except Exception:
+                    is_closed = True
+            if active_pool is not None and not getattr(active_pool, "closed", False):
+                try:
+                    active_pool.putconn(active_raw, close=is_closed)
+                except Exception:
+                    try:
+                        active_raw.close()
+                    except Exception:
+                        pass
     else:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         raw_conn = sqlite3.connect(DB_PATH)

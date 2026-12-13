@@ -1875,6 +1875,16 @@ def get_configured_password() -> str:
     return ""
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _load_login_hero_src(rev: int, backend_key: str) -> str | None:
+    """Resolve lock-screen wallpaper cleanly without uncached DB calls or cold-boot crashes."""
+    del rev, backend_key
+    try:
+        return get_hero_image_source()
+    except Exception:
+        return get_hero_image_source(custom_val="")
+
+
 def check_password_gate() -> bool:
     """Require password unlock when APP_PASSWORD is configured (recommended for cloud)."""
     expected_pw = get_configured_password()
@@ -1883,7 +1893,8 @@ def check_password_gate() -> bool:
     if st.session_state.get("is_authenticated"):
         return True
 
-    apply_background_theme(hero_src=get_hero_image_source(), animations_enabled=True)
+    hero_src = _load_login_hero_src(get_data_revision(), get_backend_cache_key())
+    apply_background_theme(hero_src=hero_src, animations_enabled=True)
     _, center_col, _ = st.columns([1.1, 1.4, 1.1])
     with center_col:
         st.markdown(

@@ -392,6 +392,70 @@ class AppHealthTests(unittest.TestCase):
         self.assertIn('overflow-y: auto !important;', css_src)
         self.assertIn('max-height: 100dvh;', css_src)
 
+    def test_postgres_stale_pool_reconnects_transparently(self) -> None:
+        from psycopg2 import OperationalError
+
+        class _FakeCursor:
+            def __init__(self, fail_first: bool) -> None:
+                self._fail_first = fail_first
+
+            def execute(self, sql: str, params: tuple = ()) -> None:
+                if self._fail_first:
+                    raise OperationalError("SSL SYSCALL error: EOF detected")
+
+            def fetchone(self) -> dict[str, str]:
+                return {"value": "https://example.com/spider.jpg"}
+
+        class _FakeRawConn:
+            def __init__(self, fail_execute: bool) -> None:
+                self.closed = 0
+                self._fail_execute = fail_execute
+
+            def cursor(self) -> _FakeCursor:
+                return _FakeCursor(self._fail_execute)
+
+            def rollback(self) -> None:
+                if self._fail_execute:
+                    raise OperationalError("connection already closed")
+
+            def close(self) -> None:
+                self.closed = 1
+
+        class _FakePool:
+            def __init__(self, conns: list[_FakeRawConn]) -> None:
+                self._conns = list(conns)
+                self.closed = False
+                self.returned: list[tuple[_FakeRawConn, bool]] = []
+
+            def getconn(self) -> _FakeRawConn:
+                return self._conns.pop(0)
+
+            def putconn(self, conn: _FakeRawConn, close: bool = False) -> None:
+                self.returned.append((conn, close))
+                if close:
+                    conn.close()
+
+            def closeall(self) -> None:
+                self.closed = True
+
+        stale_conn = _FakeRawConn(fail_execute=True)
+        fresh_conn = _FakeRawConn(fail_execute=False)
+        stale_pool = _FakePool([stale_conn])
+        fresh_pool = _FakePool([fresh_conn])
+        pools_queue = [stale_pool, fresh_pool]
+
+        with (
+            patch.object(db, "get_database_url", return_value="postgresql://u:p@host/db"),
+            patch.dict(db._PG_POOLS, {"postgresql://u:p@host/db": stale_pool}, clear=False),
+            patch.object(db, "_get_pg_pool", side_effect=lambda _u: pools_queue.pop(0)),
+            patch.object(db.time, "sleep", return_value=None),
+        ):
+            val = db.get_setting("custom_hero_image", "")
+
+        self.assertEqual(val, "https://example.com/spider.jpg")
+        self.assertTrue(stale_pool.closed)
+        self.assertEqual(fresh_pool.returned, [(fresh_conn, False)])
+
 
 if __name__ == "__main__":
     unittest.main()
