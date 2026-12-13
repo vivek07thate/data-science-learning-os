@@ -72,7 +72,7 @@ st.set_page_config(
     page_title="Data Science Learning OS · Spider-Tech",
     page_icon="🕷️",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 
 # Spider-Man ("Spider-Tech") dark-mode styling + Google Fonts.
@@ -96,17 +96,24 @@ st.markdown(
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
         }
 
-        /* Base Midnight Spider-Tech Canvas (wallpaper & web animations live on ::before / ::after) */
+        /* Base Midnight Spider-Tech Canvas (keep Streamlit's native positioning & full-height scrolling intact) */
         [data-testid="stAppViewContainer"] {
             background-color: #070B14;
-            position: relative;
         }
 
-        [data-testid="stHeader"],
-        [data-testid="stMain"] {
-            position: relative;
+        /* Raise the main flex pane above the fixed z-index: 0 background layers without altering position/height */
+        [data-testid="stAppViewContainer"] > div:not([data-testid]) {
             z-index: 1;
+        }
+
+        [data-testid="stHeader"] {
             background: transparent !important;
+        }
+
+        [data-testid="stMain"] {
+            background: transparent !important;
+            overflow-y: auto !important;
+            -webkit-overflow-scrolling: touch;
         }
 
         @keyframes bgKenBurns {
@@ -169,10 +176,9 @@ st.markdown(
             font-family: 'JetBrains Mono', monospace !important;
         }
 
-        .block-container {
-            padding-top: 1.65rem;
-            padding-bottom: 2rem;
-            animation: cardRise 0.38s cubic-bezier(0.16, 1, 0.3, 1);
+        [data-testid="stMainBlockContainer"] {
+            padding-top: 3.75rem;
+            padding-bottom: 5.5rem;
         }
 
         div[data-testid="stMetric"] {
@@ -233,16 +239,16 @@ st.markdown(
             margin-bottom: 8px;
         }
 
-        /* Sidebar shell & custom Spider-Tech scrollbar */
+        /* Sidebar shell & custom Spider-Tech scrollbar (preserve Streamlit z-index above main pane) */
         section[data-testid="stSidebar"] {
             background: linear-gradient(180deg, #090F1E 0%, #050811 100%);
             border-right: 1px solid rgba(59, 130, 246, 0.22);
-            z-index: 2;
         }
 
         section[data-testid="stSidebar"] > div:first-child,
         section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {
-            max-height: 100vh;
+            height: 100%;
+            max-height: 100dvh;
             overflow-y: auto !important;
             overflow-x: hidden;
             scrollbar-width: thin;

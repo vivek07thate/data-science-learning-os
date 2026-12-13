@@ -383,6 +383,15 @@ class AppHealthTests(unittest.TestCase):
             question_tracker._render_question_bank_tab(roadmap_df, bank_df=bank_df)
         self.assertEqual(st_clamp.session_state["bank_page_num"], expected_pages)
 
+    def test_layout_css_preserves_full_scrolling(self) -> None:
+        css_src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
+        # Never override position: relative on stAppViewContainer / stHeader / stMain (clips scroll & half-views narrow screens).
+        self.assertNotIn('[data-testid="stAppViewContainer"] {\n            background-color: #070B14;\n            position: relative;', css_src)
+        self.assertNotIn('[data-testid="stHeader"],\n        [data-testid="stMain"] {\n            position: relative;', css_src)
+        self.assertIn('[data-testid="stMain"] {', css_src)
+        self.assertIn('overflow-y: auto !important;', css_src)
+        self.assertIn('max-height: 100dvh;', css_src)
+
 
 if __name__ == "__main__":
     unittest.main()
