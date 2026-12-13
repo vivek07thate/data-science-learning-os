@@ -46,6 +46,7 @@ class _StrictStreamlitDouble:
     def __init__(self) -> None:
         self.session_state: dict = {}
         self._expander_depth = 0
+        self.expander_labels: list[str] = []
         self.sidebar = _StrictCtx(self, is_expander=False)
 
     def set_page_config(self, **kwargs) -> None:
@@ -111,6 +112,7 @@ class _StrictStreamlitDouble:
         return _StrictCtx(self)
 
     def expander(self, label, **kwargs):
+        self.expander_labels.append(str(label))
         return _StrictCtx(self, is_expander=True)
 
     def form(self, key, **kwargs):
@@ -312,6 +314,74 @@ class AppHealthTests(unittest.TestCase):
         db.update_bank_question(int(bank_df.iloc[0]["id"]), "Solved", user_notes="Done!", log_practice=True)
 
         self._run_all_pages(_StrictStreamlitDouble())
+
+    def test_data_revision_and_all_settings(self) -> None:
+        rev0 = db.get_data_revision()
+        db.set_setting("daily_question_target", "12")
+        rev1 = db.get_data_revision()
+        self.assertGreater(rev1, rev0)
+
+        all_settings = db.get_all_settings()
+        self.assertEqual(all_settings.get("daily_question_target"), "12")
+
+        db.add_study_session(
+            session_date=date.today().isoformat(),
+            session_time="10:00",
+            topic_name="Python Fundamentals",
+            duration_minutes=25,
+            concepts_learned="Generators",
+        )
+        rev2 = db.get_data_revision()
+        self.assertGreater(rev2, rev1)
+
+    def test_large_hero_image_webp_compression(self) -> None:
+        import base64
+        import io
+        from PIL import Image
+
+        # Build a > 600 KB synthetic PNG (gradient + noise) so compression triggers.
+        noise = Image.effect_noise((1800, 1000), 48).convert("RGB")
+        buf = io.BytesIO()
+        noise.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        self.assertGreater(len(png_bytes), 600_000)
+
+        hero_path = db.ASSETS_DIR / "large_test_hero.png"
+        hero_path.parent.mkdir(parents=True, exist_ok=True)
+        hero_path.write_bytes(png_bytes)
+
+        uri = app._encode_image_data_uri(str(hero_path), hero_path.stat().st_mtime)
+        self.assertTrue(uri.startswith("data:image/webp;base64,"))
+        encoded_bytes = base64.b64decode(uri.split(",", 1)[1])
+        self.assertLess(len(encoded_bytes), len(png_bytes))
+
+    def test_question_bank_pagination(self) -> None:
+        roadmap_df = db.get_roadmap_topics()
+        bank_df = db.get_question_bank()
+        self.assertGreater(len(bank_df), 15)
+        expected_pages = (len(bank_df) + 14) // 15
+
+        # Page 1 renders at most 15 question expanders + 1 "Add Your Own" expander.
+        st1 = _StrictStreamlitDouble()
+        with patch.object(question_tracker, "st", st1):
+            question_tracker._render_question_bank_tab(roadmap_df, bank_df=bank_df)
+        self.assertEqual(st1.session_state["bank_page_num"], 1)
+        self.assertEqual(len(st1.expander_labels), 16)
+
+        # Page 2 renders the next slice cleanly and clamps out-of-bounds page numbers.
+        st2 = _StrictStreamlitDouble()
+        st2.session_state["bank_page_num"] = 2
+        with patch.object(question_tracker, "st", st2):
+            question_tracker._render_question_bank_tab(roadmap_df, bank_df=bank_df)
+        self.assertEqual(st2.session_state["bank_page_num"], 2)
+        self.assertEqual(len(st2.expander_labels), 16)
+        self.assertNotEqual(st1.expander_labels[0], st2.expander_labels[0])
+
+        st_clamp = _StrictStreamlitDouble()
+        st_clamp.session_state["bank_page_num"] = 999
+        with patch.object(question_tracker, "st", st_clamp):
+            question_tracker._render_question_bank_tab(roadmap_df, bank_df=bank_df)
+        self.assertEqual(st_clamp.session_state["bank_page_num"], expected_pages)
 
 
 if __name__ == "__main__":

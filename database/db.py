@@ -29,6 +29,24 @@ DEFAULT_HERO_IMAGE = ASSETS_DIR / "spider_hero.png"
 DB_PATH = DATA_DIR / "learning_os.db"
 
 _INITIALIZED_BACKENDS: set[str] = set()
+_PG_POOLS: dict[str, Any] = {}
+_DATA_REVISION: int = 0
+
+
+def get_data_revision() -> int:
+    """Return monotonic write counter used to invalidate cached UI reads."""
+    return _DATA_REVISION
+
+
+def _bump_revision() -> None:
+    """Advance the revision counter after any database write."""
+    global _DATA_REVISION
+    _DATA_REVISION += 1
+
+
+def get_backend_cache_key() -> str:
+    """Return a stable identifier for the active SQLite path or PostgreSQL URL."""
+    return get_database_url() or str(DB_PATH)
 
 # Default 13-stage Data Science roadmap (stage_number, topic_name, description, target_hours).
 DEFAULT_ROADMAP: list[tuple[int, str, str, float]] = [
@@ -254,26 +272,52 @@ def get_storage_label() -> str:
     return "PostgreSQL (Cloud)" if is_postgres_backend() else "SQLite (data/learning_os.db)"
 
 
+def _get_pg_pool(db_url: str) -> Any:
+    """Return or create a reusable PostgreSQL connection pool for low-latency queries."""
+    pool = _PG_POOLS.get(db_url)
+    if pool is None or getattr(pool, "closed", False):
+        from psycopg2.extras import RealDictCursor
+        from psycopg2.pool import ThreadedConnectionPool
+
+        pool = ThreadedConnectionPool(
+            minconn=1,
+            maxconn=6,
+            dsn=db_url,
+            cursor_factory=RealDictCursor,
+        )
+        _PG_POOLS[db_url] = pool
+    return pool
+
+
 @contextmanager
 def get_connection() -> Iterator[_DBConnection]:
-    """Open a SQLite or PostgreSQL connection and close it cleanly on exit."""
+    """Open a SQLite or pooled PostgreSQL connection and release it cleanly on exit."""
     db_url = get_database_url()
     if db_url:
-        import psycopg2
-        from psycopg2.extras import RealDictCursor
-
-        raw_conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
-        is_pg = True
+        pool = _get_pg_pool(db_url)
+        raw_conn = pool.getconn()
+        # Re-open if a pooled cloud connection was closed during server idle.
+        if getattr(raw_conn, "closed", 0):
+            pool.putconn(raw_conn, close=True)
+            raw_conn = pool.getconn()
+        try:
+            yield _DBConnection(raw_conn, True)
+        except Exception:
+            if not getattr(raw_conn, "closed", 0):
+                raw_conn.rollback()
+            raise
+        finally:
+            if not getattr(raw_conn, "closed", 0):
+                raw_conn.rollback()
+            pool.putconn(raw_conn, close=bool(getattr(raw_conn, "closed", 0)))
     else:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         raw_conn = sqlite3.connect(DB_PATH)
         raw_conn.row_factory = sqlite3.Row
-        is_pg = False
-
-    try:
-        yield _DBConnection(raw_conn, is_pg)
-    finally:
-        raw_conn.close()
+        try:
+            yield _DBConnection(raw_conn, False)
+        finally:
+            raw_conn.close()
 
 
 def _query_df(sql: str, columns: list[str], params: tuple[Any, ...] = ()) -> pd.DataFrame:
@@ -610,6 +654,7 @@ def add_study_session(
             )
 
         conn.commit()
+    _bump_revision()
 
     return session_id
 
@@ -658,6 +703,7 @@ def delete_session(session_id: int) -> None:
     with get_connection() as conn:
         conn.execute("DELETE FROM study_sessions WHERE id = ?", (session_id,))
         conn.commit()
+    _bump_revision()
 
 
 def get_roadmap_topics() -> pd.DataFrame:
@@ -748,6 +794,7 @@ def set_subtopic_completed(subtopic_id: int, is_completed: bool) -> None:
         )
         _sync_parent_topic_status(conn, topic_name, now_iso)
         conn.commit()
+    _bump_revision()
 
 
 def add_custom_subtopic(topic_name: str, subtopic_name: str, priority: str = "Important") -> None:
@@ -783,6 +830,7 @@ def add_custom_subtopic(topic_name: str, subtopic_name: str, priority: str = "Im
         )
         _sync_parent_topic_status(conn, topic_name, now_iso)
         conn.commit()
+    _bump_revision()
 
 
 def update_topic_status(topic_name: str, new_status: str) -> None:
@@ -801,6 +849,7 @@ def update_topic_status(topic_name: str, new_status: str) -> None:
             (new_status, now_iso, topic_name),
         )
         conn.commit()
+    _bump_revision()
 
 
 def add_practice_log(
@@ -866,6 +915,7 @@ def add_practice_log(
             (now_iso, topic_name),
         )
         conn.commit()
+    _bump_revision()
 
     return log_id
 
@@ -908,6 +958,14 @@ def delete_practice_log(log_id: int) -> None:
     with get_connection() as conn:
         conn.execute("DELETE FROM practice_logs WHERE id = ?", (int(log_id),))
         conn.commit()
+    _bump_revision()
+
+
+def get_all_settings() -> dict[str, str]:
+    """Fetch all persistent settings in a single query."""
+    with get_connection() as conn:
+        rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+    return {str(row["key"]): str(row["value"]) for row in rows}
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -932,6 +990,7 @@ def set_setting(key: str, value: str) -> None:
             (key, str(value)),
         )
         conn.commit()
+    _bump_revision()
 
 
 def get_question_bank(topic_name: str | None = None) -> pd.DataFrame:
@@ -1052,6 +1111,7 @@ def update_bank_question(
             )
 
         conn.commit()
+    _bump_revision()
 
 
 def add_custom_bank_question(
@@ -1088,16 +1148,19 @@ def add_custom_bank_question(
             ),
         ).fetchone()
         conn.commit()
-        return int(row["id"]) if row is not None else 0
+        new_id = int(row["id"]) if row is not None else 0
+    if new_id > 0:
+        _bump_revision()
+    return new_id
 
 
-def get_hero_image_source() -> str | None:
+def get_hero_image_source(custom_val: str | None = None) -> str | None:
     """Resolve the active HD hero image (custom upload/URL or bundled Spider-Tech banner)."""
-    custom_val = get_setting("custom_hero_image", "").strip()
-    if custom_val:
-        if custom_val.startswith(("http://", "https://")):
-            return custom_val
-        candidate = PROJECT_ROOT / custom_val
+    val = (get_setting("custom_hero_image", "") if custom_val is None else custom_val).strip()
+    if val:
+        if val.startswith(("http://", "https://")):
+            return val
+        candidate = PROJECT_ROOT / val
         if candidate.exists():
             return str(candidate)
 

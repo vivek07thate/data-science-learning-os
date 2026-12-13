@@ -10,6 +10,7 @@ import base64
 from datetime import date, datetime, timedelta
 import hmac
 import html
+import io
 import os
 from pathlib import Path
 
@@ -24,6 +25,9 @@ from database.db import (
     clear_custom_hero_image,
     delete_session,
     get_all_sessions,
+    get_all_settings,
+    get_backend_cache_key,
+    get_data_revision,
     get_hero_image_source,
     get_practice_logs,
     get_question_bank,
@@ -172,8 +176,7 @@ st.markdown(
         }
 
         div[data-testid="stMetric"] {
-            background: linear-gradient(160deg, rgba(15, 23, 42, 0.84) 0%, rgba(11, 17, 32, 0.86) 100%);
-            backdrop-filter: blur(10px);
+            background: linear-gradient(160deg, rgba(15, 23, 42, 0.90) 0%, rgba(11, 17, 32, 0.92) 100%);
             border: 1px solid rgba(59, 130, 246, 0.28);
             border-top: 2px solid rgba(239, 68, 68, 0.78);
             border-radius: 12px;
@@ -188,32 +191,28 @@ st.markdown(
         }
 
         div[data-testid="stVerticalBlockBorderWrapper"] {
-            background: rgba(15, 23, 42, 0.82);
-            backdrop-filter: blur(10px);
+            background: rgba(15, 23, 42, 0.88);
             border-color: rgba(59, 130, 246, 0.28) !important;
             border-radius: 14px !important;
         }
 
         .os-card {
-            background: linear-gradient(155deg, rgba(15, 23, 42, 0.84) 0%, rgba(9, 14, 28, 0.88) 100%);
-            backdrop-filter: blur(10px);
+            background: linear-gradient(155deg, rgba(15, 23, 42, 0.90) 0%, rgba(9, 14, 28, 0.92) 100%);
             border: 1px solid rgba(59, 130, 246, 0.28);
             border-left: 3px solid #EF4444;
             border-radius: 14px;
             padding: 18px 20px;
             margin-bottom: 1rem;
             box-shadow: 0 8px 24px rgba(2, 6, 23, 0.42);
-            animation: cardRise 0.42s ease-out;
+            animation: cardRise 0.3s ease-out;
         }
 
         .os-quote-card {
-            background: linear-gradient(125deg, rgba(239, 68, 68, 0.16) 0%, rgba(15, 23, 42, 0.84) 48%, rgba(37, 99, 235, 0.2) 100%);
-            backdrop-filter: blur(10px);
+            background: linear-gradient(125deg, rgba(239, 68, 68, 0.16) 0%, rgba(15, 23, 42, 0.90) 48%, rgba(37, 99, 235, 0.20) 100%);
             border: 1px solid rgba(239, 68, 68, 0.38);
             border-radius: 14px;
             padding: 14px 18px;
             margin-bottom: 1rem;
-            animation: spiderSensePulse 5s ease-in-out infinite;
         }
 
         div[data-testid="stImage"] img {
@@ -520,13 +519,48 @@ st.markdown(
 
 @st.cache_data(show_spinner=False)
 def _encode_image_data_uri(image_path: str, mtime: float) -> str:
-    """Encode a local wallpaper file into a cached CSS data URI."""
+    """Encode and compress oversized local wallpapers into a lightweight cached CSS data URI."""
     del mtime  # Included in cache key so file updates invalidate the cache.
     path = Path(image_path)
+    raw_bytes = path.read_bytes()
+
+    # Compress large wallpapers (e.g. multi-MB PNGs) so CSS loads rapidly over the web.
+    if len(raw_bytes) > 600_000:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                if img.width > 1600:
+                    ratio = 1600 / img.width
+                    img = img.resize((1600, max(1, int(img.height * ratio))), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, format="WEBP", quality=82, method=4)
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                return f"data:image/webp;base64,{b64}"
+        except Exception:
+            pass
+
     ext = path.suffix.lower().lstrip(".")
     mime = "image/jpeg" if ext in ("jpg", "jpeg") else f"image/{ext or 'png'}"
-    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _load_workspace_bundle(
+    rev: int,
+    backend_key: str,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, str]]:
+    """Fetch all core tables and settings in one cached bundle per write revision."""
+    del rev, backend_key
+    return (
+        get_all_sessions(),
+        get_practice_logs(),
+        get_roadmap_topics(),
+        get_roadmap_subtopics(),
+        get_question_bank(),
+        get_all_settings(),
+    )
 
 
 def _resolve_background_url(hero_src: str | None) -> str:
@@ -542,18 +576,17 @@ def _resolve_background_url(hero_src: str | None) -> str:
 
 
 def apply_background_theme(hero_src: str | None, animations_enabled: bool = True) -> None:
-    """Apply the HD Spider-Tech image theme and animated spiderwebs to the background."""
+    """Apply the HD Spider-Tech image theme and lightweight animated spiderwebs."""
     bg_url = _resolve_background_url(hero_src)
     bg_layer_css = (
         f'background-image: linear-gradient(155deg, rgba(7, 11, 20, 0.74) 0%, rgba(10, 16, 30, 0.68) 52%, rgba(7, 11, 20, 0.84) 100%), url("{bg_url}");'
         if bg_url
         else "background-image: radial-gradient(circle at 80% 15%, rgba(239, 68, 68, 0.2), transparent 40%), radial-gradient(circle at 18% 85%, rgba(37, 99, 235, 0.22), transparent 45%);"
     )
-    ken_burns = "animation: bgKenBurns 28s ease-in-out infinite;" if (animations_enabled and bg_url) else ""
-    web_drift = (
-        "animation: webGridDrift 32s linear infinite, webAmbientPulse 7s ease-in-out infinite;"
+    web_anim = (
+        "animation: webAmbientPulse 8s ease-in-out infinite;"
         if animations_enabled
-        else "opacity: 0.45;"
+        else "opacity: 0.5;"
     )
 
     st.markdown(
@@ -569,7 +602,6 @@ def apply_background_theme(hero_src: str | None, animations_enabled: bool = True
                 background-size: cover;
                 background-position: center center;
                 background-repeat: no-repeat;
-                {ken_burns}
             }}
 
             [data-testid="stAppViewContainer"]::after {{
@@ -582,11 +614,12 @@ def apply_background_theme(hero_src: str | None, animations_enabled: bool = True
                     radial-gradient(circle at 92% 6%, rgba(239, 68, 68, 0.16), transparent 36%),
                     radial-gradient(circle at 8% 92%, rgba(59, 130, 246, 0.18), transparent 38%),
                     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140' viewBox='0 0 140 140'%3E%3Cg stroke='rgba(248,250,252,0.065)' stroke-width='0.95' fill='none'%3E%3Cpath d='M0 0 L140 140 M140 0 L0 140 M70 0 L70 140 M0 70 L140 70'/%3E%3Ccircle cx='70' cy='70' r='26'/%3E%3Ccircle cx='70' cy='70' r='54'/%3E%3C/g%3E%3C/svg%3E"),
-                    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 500'%3E%3Cg stroke='rgba(239,68,68,0.16)' stroke-width='1.1' fill='none'%3E%3Cpath d='M800 0 L520 0 M800 0 L555 95 M800 0 L615 175 M800 0 L705 235 M800 0 L800 280'/%3E%3Cpath d='M730 0 Q738 45 800 65'/%3E%3Cpath d='M655 0 Q672 98 800 132'/%3E%3Cpath d='M580 0 Q610 155 800 202'/%3E%3C/g%3E%3C/svg%3E");
+                    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 500'%3E%3Cg stroke='rgba(239,68,68,0.18)' stroke-width='1.1' fill='none'%3E%3Cpath d='M800 0 L520 0 M800 0 L555 95 M800 0 L615 175 M800 0 L705 235 M800 0 L800 280'/%3E%3Cpath d='M730 0 Q738 45 800 65'/%3E%3Cpath d='M655 0 Q672 98 800 132'/%3E%3Cpath d='M580 0 Q610 155 800 202'/%3E%3C/g%3E%3C/svg%3E");
                 background-size: cover, cover, 140px 140px, 600px auto;
                 background-position: 0 0, 0 0, 0 0, top right;
                 background-repeat: repeat, repeat, repeat, no-repeat;
-                {web_drift}
+                will-change: opacity;
+                {web_anim}
             }}
         </style>
         """,
@@ -604,6 +637,8 @@ def render_dashboard(
     practice_df: pd.DataFrame,
     roadmap_df: pd.DataFrame,
     subtopics_df: pd.DataFrame,
+    bank_df: pd.DataFrame | None = None,
+    settings: dict[str, str] | None = None,
 ) -> None:
     """Render the Spider-Tech overview metrics, daily quote, quick actions, and charts."""
     st.title("🕷️ Dashboard · Spider-OS")
@@ -654,7 +689,11 @@ def render_dashboard(
         practice_df=practice_df,
     )
 
-    saved_target_str = get_setting("daily_question_target", "10")
+    saved_target_str = (
+        settings.get("daily_question_target", "10")
+        if settings is not None
+        else get_setting("daily_question_target", "10")
+    )
     try:
         daily_q_target = max(1, int(saved_target_str))
     except ValueError:
@@ -665,7 +704,8 @@ def render_dashboard(
         roadmap_df=roadmap_df,
         daily_target=daily_q_target,
     )
-    bank_df = get_question_bank()
+    if bank_df is None:
+        bank_df = get_question_bank()
     bank_total = len(bank_df)
     bank_solved = int((bank_df["status"] == "Solved").sum()) if not bank_df.empty else 0
 
@@ -927,13 +967,13 @@ def _handle_pomodoro_auto_completion() -> None:
     st.rerun()
 
 
-@st.fragment(run_every=1)
-def render_floating_clock_widget() -> None:
-    """Render a persistent bottom-right live digital clock and active timer badge."""
+def _draw_floating_clock_html(show_seconds: bool) -> None:
+    """Render the bottom-right transparent live clock & optional timer badge."""
     _handle_pomodoro_auto_completion()
 
     now_dt = datetime.now()
-    clock_str = now_dt.strftime("%I:%M:%S %p").lstrip("0")
+    time_fmt = "%I:%M:%S %p" if show_seconds else "%I:%M %p"
+    clock_str = now_dt.strftime(time_fmt).lstrip("0")
     date_str = now_dt.strftime("%a, %b %d · %Y")
 
     status = str(st.session_state.get("timer_status", "idle"))
@@ -974,8 +1014,28 @@ def render_floating_clock_widget() -> None:
 
 
 @st.fragment(run_every=1)
-def _render_focus_live_display() -> None:
-    """Render the live 1-second digital clock and timer console inside Focus Room."""
+def _render_floating_clock_live() -> None:
+    """1-second live ticking floating clock when a timer is active."""
+    _draw_floating_clock_html(show_seconds=True)
+
+
+@st.fragment(run_every=30)
+def _render_floating_clock_idle() -> None:
+    """Low-overhead floating clock refreshed every 30s when no timer is running."""
+    _draw_floating_clock_html(show_seconds=False)
+
+
+def render_floating_clock_widget(active_page: str = "Dashboard") -> None:
+    """Use 1-second ticks only when timer is running or inside Focus Room."""
+    is_running = st.session_state.get("timer_status") == "running"
+    if is_running or active_page == "Focus Room":
+        _render_floating_clock_live()
+    else:
+        _render_floating_clock_idle()
+
+
+def _draw_focus_console_html() -> None:
+    """Draw the Focus Room console readout."""
     _handle_pomodoro_auto_completion()
 
     now_dt = datetime.now()
@@ -1024,6 +1084,12 @@ def _render_focus_live_display() -> None:
         """,
         unsafe_allow_html=True,
     )
+
+
+@st.fragment(run_every=1)
+def _render_focus_live_display() -> None:
+    """Render the live 1-second digital clock and timer console when timer is running."""
+    _draw_focus_console_html()
 
 
 def render_focus_room(
@@ -1135,8 +1201,11 @@ def render_focus_room(
                 reset_timer(st.session_state)
                 st.rerun()
 
-    # Render live 1-second display fragment (no interactive inputs inside).
-    _render_focus_live_display()
+    # Render live 1-second display only while running; draw static console when idle/paused.
+    if timer_status == "running":
+        _render_focus_live_display()
+    else:
+        _draw_focus_console_html()
 
     # Control buttons sit outside the 1-second ticker so clicks are always crisp.
     timer_status = str(st.session_state["timer_status"])
@@ -1656,6 +1725,7 @@ def render_sidebar(
     practice_df: pd.DataFrame,
     roadmap_df: pd.DataFrame,
     subtopics_df: pd.DataFrame,
+    settings: dict[str, str] | None = None,
 ) -> str:
     """Render the styled navigation sidebar and live study snapshot."""
     valid_page_ids = {page_id for page_id, _ in NAV_ITEMS}
@@ -1737,7 +1807,11 @@ def render_sidebar(
             unsafe_allow_html=True,
         )
 
-        animations_on = get_setting("web_animations", "1") == "1"
+        animations_on = (
+            (settings.get("web_animations", "1") == "1")
+            if settings is not None
+            else (get_setting("web_animations", "1") == "1")
+        )
         toggled_anim = st.toggle("🕸️ Background Web Animation", value=animations_on, key="sidebar_web_anim")
         if toggled_anim != animations_on:
             set_setting("web_animations", "1" if toggled_anim else "0")
@@ -1835,25 +1909,32 @@ def main() -> None:
     init_db()
     if not check_password_gate():
         return
-    sessions_df = get_all_sessions()
-    practice_df = get_practice_logs()
-    roadmap_df = get_roadmap_topics()
-    subtopics_df = get_roadmap_subtopics()
+    sessions_df, practice_df, roadmap_df, subtopics_df, bank_df, settings = _load_workspace_bundle(
+        get_data_revision(),
+        get_backend_cache_key(),
+    )
 
     default_topic = str(roadmap_df.iloc[0]["topic_name"]) if not roadmap_df.empty else "Python Fundamentals"
     init_timer_state(st.session_state, default_topic=default_topic)
 
-    page = render_sidebar(sessions_df, practice_df, roadmap_df, subtopics_df)
+    page = render_sidebar(sessions_df, practice_df, roadmap_df, subtopics_df, settings=settings)
 
-    # Apply the HD image & animated spiderweb background theme across all pages.
+    # Apply the HD image & lightweight spiderweb background theme across all pages.
     apply_background_theme(
-        hero_src=get_hero_image_source(),
-        animations_enabled=(get_setting("web_animations", "1") == "1"),
+        hero_src=get_hero_image_source(settings.get("custom_hero_image", "")),
+        animations_enabled=(settings.get("web_animations", "1") == "1"),
     )
-    render_floating_clock_widget()
+    render_floating_clock_widget(active_page=page)
 
     if page == "Dashboard":
-        render_dashboard(sessions_df, practice_df, roadmap_df, subtopics_df)
+        render_dashboard(
+            sessions_df,
+            practice_df,
+            roadmap_df,
+            subtopics_df,
+            bank_df=bank_df,
+            settings=settings,
+        )
     elif page == "Focus Room":
         render_focus_room(sessions_df, roadmap_df, subtopics_df)
     elif page == "Daily Logbook":
@@ -1863,7 +1944,14 @@ def main() -> None:
     elif page == "Learning Roadmap":
         render_roadmap(sessions_df, practice_df, roadmap_df, subtopics_df)
     elif page == "Question Tracker":
-        render_question_tracker(sessions_df, practice_df, roadmap_df, subtopics_df)
+        render_question_tracker(
+            sessions_df,
+            practice_df,
+            roadmap_df,
+            subtopics_df,
+            bank_df=bank_df,
+            settings=settings,
+        )
     elif page == "Analytics":
         render_analytics_page(sessions_df, practice_df, roadmap_df, subtopics_df)
     elif page == "AI Study Mentor":

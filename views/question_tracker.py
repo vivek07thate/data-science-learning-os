@@ -29,9 +29,13 @@ DIFF_COLORS = {
 }
 
 
-def _render_question_bank_tab(roadmap_df: pd.DataFrame) -> None:
+def _render_question_bank_tab(
+    roadmap_df: pd.DataFrame,
+    bank_df: pd.DataFrame | None = None,
+) -> None:
     """Render the curated takeUforward-style coding & Data Science interview bank."""
-    bank_df = get_question_bank()
+    if bank_df is None:
+        bank_df = get_question_bank()
     if bank_df.empty:
         st.info("Question bank is empty.")
         return
@@ -79,12 +83,37 @@ def _render_question_bank_tab(roadmap_df: pd.DataFrame) -> None:
         if sel_path != "All Paths":
             filtered = filtered[filtered["coding_path"] == sel_path]
 
-    st.caption(f"Showing **{len(filtered)}** problems ({int((filtered['status'] == 'Solved').sum())} solved in current view)")
+    total_filtered = len(filtered)
+    solved_filtered = int((filtered["status"] == "Solved").sum())
+    page_size = 15
+    total_pages = max(1, (total_filtered + page_size - 1) // page_size)
 
-    if filtered.empty:
+    if "bank_page_num" not in st.session_state:
+        st.session_state["bank_page_num"] = 1
+    current_page = min(max(1, int(st.session_state["bank_page_num"])), total_pages)
+    st.session_state["bank_page_num"] = current_page
+
+    start_idx = (current_page - 1) * page_size
+    end_idx = min(total_filtered, start_idx + page_size)
+    page_df = filtered.iloc[start_idx:end_idx]
+
+    nav_c1, nav_c2, nav_c3, nav_c4 = st.columns([2.4, 0.8, 1.0, 0.8])
+    nav_c1.caption(
+        f"Showing **{start_idx + 1 if total_filtered else 0}–{end_idx}** of **{total_filtered}** problems "
+        f"({solved_filtered} solved in filter)"
+    )
+    if nav_c2.button("◀ Prev", disabled=(current_page <= 1), key="bank_prev_btn", width="stretch"):
+        st.session_state["bank_page_num"] = current_page - 1
+        st.rerun()
+    nav_c3.caption(f"Page **{current_page} / {total_pages}**")
+    if nav_c4.button("Next ▶", disabled=(current_page >= total_pages), key="bank_next_btn", width="stretch"):
+        st.session_state["bank_page_num"] = current_page + 1
+        st.rerun()
+
+    if page_df.empty:
         st.info("No problems match these filters.")
     else:
-        for _, q in filtered.iterrows():
+        for _, q in page_df.iterrows():
             qid = int(q["id"])
             q_title = str(q["question_title"])
             q_stage = str(q["topic_name"])
@@ -193,6 +222,8 @@ def render_question_tracker(
     practice_df: pd.DataFrame,
     roadmap_df: pd.DataFrame,
     subtopics_df: pd.DataFrame,
+    bank_df: pd.DataFrame | None = None,
+    settings: dict[str, str] | None = None,
 ) -> None:
     """Render the Question Practice Tracker and Company Interview Question Bank."""
     st.title("🎯 Question Practice Tracker")
@@ -200,7 +231,11 @@ def render_question_tracker(
         "Master Easy, Intermediate, and Hard problems (takeUforward coding paths + Data Science interviews) and track accuracy."
     )
 
-    saved_target_str = get_setting("daily_question_target", "10")
+    saved_target_str = (
+        settings.get("daily_question_target", "10")
+        if settings is not None
+        else get_setting("daily_question_target", "10")
+    )
     try:
         saved_target = max(1, int(saved_target_str))
     except ValueError:
@@ -249,7 +284,7 @@ def render_question_tracker(
     )
 
     with tab_bank:
-        _render_question_bank_tab(roadmap_df)
+        _render_question_bank_tab(roadmap_df, bank_df=bank_df)
 
     with tab_log:
         st.subheader("Log a Practice Set")
